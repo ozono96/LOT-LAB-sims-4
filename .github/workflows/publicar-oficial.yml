@@ -25,8 +25,6 @@ permissions:
   pages: write
   id-token: write
 
-# Este workflow solo se ejecuta manualmente. No se conecta todavía a las
-# automatizaciones de Google Sheets ni a la conversión WebP.
 concurrency:
   group: "pages-oficial"
   cancel-in-progress: false
@@ -36,6 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       modo: ${{ inputs.modo }}
+      technical_build_id: ${{ steps.manifest.outputs.technical_build_id }}
     steps:
       - name: Comprobar que la Release es oficial
         env:
@@ -60,11 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/release-pkg
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "lotlab-oficial.zip" \
-            --pattern "lotlab-oficial.sha256" \
-            --dir /tmp/release-pkg
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "lotlab-oficial.zip" --pattern "lotlab-oficial.sha256" --dir /tmp/release-pkg
           test -s /tmp/release-pkg/lotlab-oficial.zip
           test -s /tmp/release-pkg/lotlab-oficial.sha256
 
@@ -77,48 +72,65 @@ jobs:
           ACTUAL_SHA256="$(sha256sum lotlab-oficial.zip | cut -d ' ' -f 1)"
           ASSET_SHA256="$(awk 'NR==1 {print $1}' lotlab-oficial.sha256)"
           if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ] || [ "$ACTUAL_SHA256" != "$ASSET_SHA256" ]; then
-            echo "::error::El SHA-256 del ZIP no coincide con el valor esperado y el checksum de la Release."
+            echo "::error::El SHA-256 del ZIP no coincide."
             exit 1
           fi
-          echo "SHA-256 verificado: $ACTUAL_SHA256"
 
-      - name: Validar y extraer exportación oficial
+      - name: Validar exportación oficial y manifiesto
+        id: manifest
         run: |
           set -euo pipefail
           rm -rf _site
           python3 - <<'PY'
-          import stat
-          import zipfile
-          from pathlib import PurePosixPath
+          import json, os, re, stat, zipfile
+          from pathlib import Path, PurePosixPath
 
           archive = "/tmp/release-pkg/lotlab-oficial.zip"
           forbidden = {"editor-local", "servidor-local", ".git", ".github"}
           with zipfile.ZipFile(archive) as z:
               for info in z.infolist():
                   name = info.filename
-                  path = PurePosixPath(name)
-                  if path.is_absolute() or ".." in path.parts or not path.parts:
+                  p = PurePosixPath(name)
+                  if p.is_absolute() or ".." in p.parts or not p.parts:
                       raise SystemExit(f"Ruta insegura en ZIP: {name}")
-                  if any(part in forbidden for part in path.parts):
-                      raise SystemExit(f"Carpeta privada/no publicable detectada: {name}")
-                  if any(part.lower() == ".env" or part.lower().startswith(".env.") for part in path.parts):
+                  if any(part in forbidden for part in p.parts):
+                      raise SystemExit(f"Carpeta privada detectada: {name}")
+                  if any(part.lower() == ".env" or part.lower().startswith(".env.") for part in p.parts):
                       raise SystemExit(f"Archivo de entorno detectado: {name}")
                   if name.endswith((".bat", ".ps1")):
                       raise SystemExit(f"Script local no publicable detectado: {name}")
-                  mode = info.external_attr >> 16
-                  if stat.S_ISLNK(mode):
+                  if stat.S_ISLNK(info.external_attr >> 16):
                       raise SystemExit(f"Enlace simbólico no permitido: {name}")
               bad = z.testzip()
               if bad:
                   raise SystemExit(f"CRC incorrecto en: {bad}")
               z.extractall("_site")
+
+          site = Path("_site")
+          for req in ["index.html", "404.html", "EXPORT-MANIFEST.json"]:
+              if not (site / req).is_file():
+                  raise SystemExit(f"Falta archivo obligatorio: {req}")
+          for folder in ["css", "js", "data", "img", "font"]:
+              if not (site / folder).is_dir():
+                  raise SystemExit(f"Falta carpeta obligatoria: {folder}")
+
+          manifest = json.loads((site / "EXPORT-MANIFEST.json").read_text("utf-8"))
+          build_id = manifest.get("technicalBuildId")
+          if not build_id or not manifest.get("publicVersion") or not isinstance(manifest.get("hashes"), dict):
+              raise SystemExit("EXPORT-MANIFEST.json incompleto")
+
+          html = (site / "index.html").read_text("utf-8")
+          for m in re.finditer(r'(?:src|href)=["\']([^"\']+)["\']', html, re.I):
+              ref = m.group(1).strip()
+              if not ref or ref.startswith(("http://", "https://", "//", "data:", "blob:", "#", "javascript:", "/web/")):
+                  continue
+              rel = ref.split("#")[0].split("?")[0].lstrip("/")
+              if not (site / rel).exists():
+                  raise SystemExit(f"Referencia rota en index.html: {ref}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"technical_build_id={build_id}\n")
           PY
-          test -s _site/index.html
-          test -s _site/404.html
-          for folder in css js data img font; do
-            test -d "_site/$folder" || { echo "::error::Falta la carpeta $folder"; exit 1; }
-          done
-          echo "Exportación oficial validada correctamente."
 
       - name: Configurar GitHub Pages
         if: inputs.modo == 'desplegar'
@@ -148,3 +160,25 @@ jobs:
       - name: Publicar en GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verificar propagación en Fastly / GitHub Pages
+        env:
+          EXPECTED_BUILD_ID: ${{ needs.build.outputs.technical_build_id }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          MANIFEST_URL="${PAGE_URL%/}/EXPORT-MANIFEST.json"
+          MAX_INTENTOS=18
+          ESPERA_SEG=10
+          for i in $(seq 1 $MAX_INTENTOS); do
+            RESP=$(curl -fsS -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$MANIFEST_URL" || true)
+            SERVED_ID=$(printf '%s' "$RESP" | python3 -c 'import sys, json; d = sys.stdin.read(); print(json.loads(d).get("technicalBuildId", "") if d.strip() else "")' || true)
+            echo "Intento $i/$MAX_INTENTOS: esperado=$EXPECTED_BUILD_ID | servido=$SERVED_ID"
+            if [ -n "$EXPECTED_BUILD_ID" ] && [ "$SERVED_ID" = "$EXPECTED_BUILD_ID" ]; then
+              echo "OK: Fastly / GitHub Pages ya sirve la nueva publicación ($EXPECTED_BUILD_ID)."
+              exit 0
+            fi
+            sleep $ESPERA_SEG
+          done
+          echo "::error::Tiempo de espera agotado: Fastly/Pages sigue sin servir technicalBuildId=$EXPECTED_BUILD_ID"
+          exit 1

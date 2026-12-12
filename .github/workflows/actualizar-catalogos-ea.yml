@@ -88,15 +88,56 @@ jobs:
             STAMP=$(date -u +%Y%m%d-%H%M%S)
             TAG="${PREFIX}-${STAMP}"
             python3 - <<PY
-          import hashlib, json, zipfile
+          import datetime, hashlib, json, re, zipfile
           from pathlib import Path
+
           site = Path("./_site")
           mf_path = site / "EXPORT-MANIFEST.json"
-          if mf_path.is_file():
-              mf = json.loads(mf_path.read_text("utf-8"))
-              mf["technicalBuildId"] = f"${STAMP}-ea-sync"
-              mf["eaSyncAt"] = "${STAMP}"
-              mf_path.write_text(json.dumps(mf, indent=2, ensure_ascii=False), "utf-8")
+          mf = json.loads(mf_path.read_text("utf-8")) if mf_path.is_file() else {}
+          short_hash = hashlib.sha256(f"${STAMP}-${ENT}".encode()).hexdigest()[:12]
+          new_build_id = f"${STAMP}-{short_hash}"
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+          # Recalcular hashes de archivos de datos y recursos para invalidar caché en lotlabAssetUrl()
+          hashes = mf.get("hashes") if isinstance(mf.get("hashes"), dict) else {}
+          for rel_prefix in ["data/", "img/packs/"]:
+              for f in site.rglob("*"):
+                  if f.is_file():
+                      rel = f.relative_to(site).as_posix()
+                      if rel.startswith(rel_prefix):
+                          hashes[rel] = hashlib.sha256(f.read_bytes()).hexdigest()[:16]
+
+          mf["technicalBuildId"] = new_build_id
+          mf["publishedAt"] = published_at
+          mf["eaSyncAt"] = "${STAMP}"
+          mf["hashes"] = hashes
+          mf_path.write_text(json.dumps(mf, indent=2, ensure_ascii=False), "utf-8")
+
+          # Actualizar __LOTLAB_BUILD__ en index.html y 404.html para que coincida exactamente con EXPORT-MANIFEST.json
+          build_payload = {
+              "publicVersion": mf.get("publicVersion") or mf.get("versionCompleta") or "1.2.9.2",
+              "technicalBuildId": new_build_id,
+              "publishedAt": published_at,
+              "environment": mf.get("environment") or "${ENT}",
+              "hashes": hashes
+          }
+          build_script = f'<script id="lotlabBuildData">window.__LOTLAB_BUILD__ = {json.dumps(build_payload, separators=(",", ":"), ensure_ascii=False)};</script>'
+          pat = re.compile(r'<script\s+id=["\']lotlabBuildData["\']>.*?</script>', re.S)
+          for html_name in ["index.html", "404.html"]:
+              hp = site / html_name
+              if hp.is_file():
+                  txt = hp.read_text("utf-8")
+                  if pat.search(txt):
+                      txt = pat.sub(lambda _: build_script, txt, count=1)
+                      hp.write_text(txt, "utf-8")
+
+          # Actualizar ID técnico en VERSION.txt sin tocar la versión pública
+          vp = site / "VERSION.txt"
+          if vp.is_file():
+              vtxt = vp.read_text("utf-8")
+              vtxt = re.sub(r'^(ID técnico:\s*).*$', rf'\g<1>{new_build_id}', vtxt, flags=re.M)
+              vp.write_text(vtxt, "utf-8")
+
           out_zip = Path("/tmp/ea-pkg/$ZIP_NAME")
           with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
               for f in sorted(site.rglob("*")):

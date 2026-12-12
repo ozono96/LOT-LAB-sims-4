@@ -1,0 +1,138 @@
+name: Actualizar catálogos desde EA Store
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      forzar_redeploy:
+        description: "Reconstruir y redesplegar Pages aunque no haya novedades"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "lotlab-ea-catalog-sync-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  actualizar-catalogos:
+    runs-on: ubuntu-latest
+    outputs:
+      desplegar: ${{ steps.sync.outputs.desplegar }}
+    steps:
+      - name: Descargar repositorio de workflows
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Descargar paquete web vigente desde la última Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ea-pkg ./_site
+          mkdir -p /tmp/ea-pkg ./_site
+          if [[ "${{ github.repository }}" == *"-preview"* ]]; then
+            ZIP_NAME="lotlab-preview.zip"
+          else
+            ZIP_NAME="lotlab-oficial.zip"
+          fi
+          LATEST_TAG=$(gh release list -R "${{ github.repository }}" -L 1 --json tagName --jq '.[0].tagName')
+          echo "Última release detectada: $LATEST_TAG ($ZIP_NAME)"
+          gh release download "$LATEST_TAG" -R "${{ github.repository }}" -p "$ZIP_NAME" -D /tmp/ea-pkg
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/ea-pkg/$ZIP_NAME').extractall('./_site')"
+
+      - name: Ejecutar actualización automática desde EA Store
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.repository }}" == *"-preview"* ]]; then
+            ENT="preview"
+            ZIP_NAME="lotlab-preview.zip"
+            SHA_NAME="lotlab-preview.sha256"
+            PREFIX="preview-ea"
+          else
+            ENT="produccion"
+            ZIP_NAME="lotlab-oficial.zip"
+            SHA_NAME="lotlab-oficial.sha256"
+            PREFIX="oficial-ea"
+          fi
+
+          BEFORE_PACKS=$(sha256sum ./_site/data/catalogo-packs.json | awk '{print $1}')
+          BEFORE_MKT=$(sha256sum ./_site/data/catalogo-marketplace.json | awk '{print $1}')
+
+          node ".github/scripts/ea-auto-updater.js" --root=./_site --env="$ENT"
+
+          AFTER_PACKS=$(sha256sum ./_site/data/catalogo-packs.json | awk '{print $1}')
+          AFTER_MKT=$(sha256sum ./_site/data/catalogo-marketplace.json | awk '{print $1}')
+
+          CHANGED="false"
+          if [ "$BEFORE_PACKS" != "$AFTER_PACKS" ] || [ "$BEFORE_MKT" != "$AFTER_MKT" ]; then
+            CHANGED="true"
+          fi
+
+          FORZAR="${{ github.event.inputs.forzar_redeploy }}"
+          if [ "$CHANGED" = "true" ] || [ "$FORZAR" = "true" ]; then
+            echo "desplegar=true" >> "$GITHUB_OUTPUT"
+            STAMP=$(date -u +%Y%m%d-%H%M%S)
+            TAG="${PREFIX}-${STAMP}"
+            python3 - <<PY
+          import hashlib, json, zipfile
+          from pathlib import Path
+          site = Path("./_site")
+          mf_path = site / "EXPORT-MANIFEST.json"
+          if mf_path.is_file():
+              mf = json.loads(mf_path.read_text("utf-8"))
+              mf["technicalBuildId"] = f"${STAMP}-ea-sync"
+              mf["eaSyncAt"] = "${STAMP}"
+              mf_path.write_text(json.dumps(mf, indent=2, ensure_ascii=False), "utf-8")
+          out_zip = Path("/tmp/ea-pkg/$ZIP_NAME")
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
+              for f in sorted(site.rglob("*")):
+                  if f.is_file():
+                      z.write(f, f.relative_to(site).as_posix())
+          sha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+          Path("/tmp/ea-pkg/$SHA_NAME").write_text(f"{sha}  $ZIP_NAME\n", "utf-8")
+          PY
+            if [ "$ENT" = "preview" ]; then
+              gh release create "$TAG" /tmp/ea-pkg/$ZIP_NAME /tmp/ea-pkg/$SHA_NAME -R "${{ github.repository }}" --title "Preview EA Sync $STAMP" --notes "Actualización automática EA Store ($ENT)" --prerelease
+            else
+              gh release create "$TAG" /tmp/ea-pkg/$ZIP_NAME /tmp/ea-pkg/$SHA_NAME -R "${{ github.repository }}" --title "Oficial EA Sync $STAMP" --notes "Actualización automática EA Store ($ENT)"
+            fi
+          else
+            echo "desplegar=false" >> "$GITHUB_OUTPUT"
+            echo "Sin novedades respecto a la última release."
+          fi
+
+      - name: Configurar GitHub Pages
+        if: steps.sync.outputs.desplegar == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Preparar artefacto de Pages
+        if: steps.sync.outputs.desplegar == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+  deploy:
+    needs: actualizar-catalogos
+    if: needs.actualizar-catalogos.outputs.desplegar == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Desplegar en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

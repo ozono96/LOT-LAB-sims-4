@@ -635,6 +635,7 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
 
   // 2. Consultar packs tradicionales en EA Store (o fuente mock en pruebas)
   const packsOficiales = [];
+  const categoriasPackConError = new Set();
   if (typeof opciones._fetchPacksEA === "function") {
     const ext = await opciones._fetchPacksEA();
     if (Array.isArray(ext)) packsOficiales.push(...ext);
@@ -653,6 +654,7 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
             }
           });
         } catch (err) {
+          categoriasPackConError.add(cat.tipo);
           log.packs.errores.push(`${cat.slug} p${pageNum}: ${err.message}`);
         }
       }
@@ -738,6 +740,10 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         precioNormal: eaPack.precioNormal,
         precioPromocional: eaPack.precioPromocional,
         descuentoPorcentaje: eaPack.descuentoPorcentaje || 0,
+        estadoPromocion: (typeof eaPack.precioPromocional === "number" && eaPack.precioPromocional < eaPack.precioNormal) ? "oferta_activa" : "sin_oferta",
+        ofertaVerificada: true,
+        fechaFinPromo: eaPack.fechaFinPromo || null,
+        ultimaVerificacionEA: log.ejecutadoEn,
         precioSugerido: typeof eaPack.precioNormal === "number"
           ? (eaPack.precioNormal === 0 ? "Gratis" : `${eaPack.precioNormal.toFixed(2).replace(".", ",")} €`)
           : "",
@@ -753,11 +759,18 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         icono: "",
         lotlab: null,
         estadoVinculacion: "pendiente",
+        estadoEA: "disponible",
+        estadoVinculacionEA: "pendiente",
+        estadoBaseMaestra: "pendiente_base_maestra",
+        estadoRecursos: (portadaRel && capturasRel.length > 0) ? "completo" : (portadaRel ? "parcial" : "pendiente"),
+        visibleEnWeb: true,
         bloqueos: { total: false, campos: {}, imagenes: {} },
         origenAutoEA: true,
         ultimaActualizacionEA: log.ejecutadoEn
       };
       resolverVinculacionAutomaticaPack(nuevoPack, packsList, eaPack, dbPacks);
+      nuevoPack.estadoVinculacionEA = nuevoPack.enlaceFuente ? "vinculado" : "pendiente";
+      nuevoPack.estadoBaseMaestra = nuevoPack.lotlab ? "integrado" : "pendiente_base_maestra";
       packsList.push(nuevoPack);
       mapaPacksExist.set(`id:${idNuevo}`, nuevoPack);
       mapaPacksExist.set(slugKey, nuevoPack);
@@ -793,12 +806,22 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
       if (typeof eaPack.precioNormal === "number") {
         aplicarCampo("precioNormal", eaPack.precioNormal);
         if (!blq.total && !camposBlq.precioPromocional) {
-          const promoVal = typeof eaPack.precioPromocional === "number" ? eaPack.precioPromocional : null;
-          if (existente.precioPromocional !== promoVal) {
+          const promoVal = typeof eaPack.precioPromocional === "number" && eaPack.precioPromocional < eaPack.precioNormal
+            ? eaPack.precioPromocional
+            : null;
+          const prevEstadoPromo = existente.estadoPromocion || (existente.precioPromocional !== null && existente.precioPromocional !== undefined ? "oferta_activa" : "sin_oferta");
+          const nuevoEstadoPromo = promoVal !== null
+            ? "oferta_activa"
+            : (prevEstadoPromo === "oferta_activa" ? "oferta_finalizada" : "sin_oferta");
+          if (existente.precioPromocional !== promoVal || existente.estadoPromocion !== nuevoEstadoPromo) {
             existente.precioPromocional = promoVal;
-            existente.descuentoPorcentaje = promoVal !== null ? (eaPack.descuentoPorcentaje || 0) : 0;
+            existente.descuentoPorcentaje = promoVal !== null ? (eaPack.descuentoPorcentaje || Math.round(((eaPack.precioNormal - promoVal) / eaPack.precioNormal) * 100)) : 0;
+            existente.estadoPromocion = nuevoEstadoPromo;
+            existente.fechaFinPromo = eaPack.fechaFinPromo || null;
             mod = true;
           }
+          existente.ofertaVerificada = true;
+          existente.ultimaVerificacionEA = log.ejecutadoEn;
         }
       }
 
@@ -875,10 +898,28 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         resolverVinculacionAutomaticaPack(existente, packsList, eaPack, dbPacks);
         if (existente.estadoVinculacion !== prevEst) mod = true;
       }
+      existente.estadoEA = "disponible";
+      existente.estadoVinculacionEA = existente.enlaceFuente ? "vinculado" : "pendiente";
+      existente.estadoBaseMaestra = existente.lotlab ? "integrado" : "pendiente_base_maestra";
+      existente.estadoRecursos = (existente.portada && Array.isArray(existente.capturas) && existente.capturas.length > 0)
+        ? "completo"
+        : (existente.portada ? "parcial" : "pendiente");
+      existente.visibleEnWeb = true;
 
       if (mod) {
         existente.ultimaActualizacionEA = log.ejecutadoEn;
         log.packs.actualizados++;
+      }
+    }
+  }
+
+  // Si alguna categoría de packs falló al consultar EA, marcar error_consulta sin borrar precioNormal ni ofertas válidas previas
+  if (categoriasPackConError.size > 0) {
+    const slugsConsultados = new Set(packsOficiales.map(p => String(p.slug || "").toLowerCase()));
+    for (const p of packsList) {
+      if (categoriasPackConError.has(p.tipo) && !slugsConsultados.has(String(p.slugEA || "").toLowerCase())) {
+        p.estadoPromocion = "error_consulta";
+        p.ofertaVerificada = false;
       }
     }
   }
@@ -955,6 +996,11 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           confianza: "verificada",
           lotlab: null,
           estadoVinculacion: "pendiente",
+          estadoEA: "disponible",
+          estadoVinculacionEA: "vinculado",
+          estadoBaseMaestra: "pendiente_base_maestra",
+          estadoRecursos: portM ? "parcial" : "pendiente",
+          visibleEnWeb: true,
           bloqueos: { total: false, campos: {}, imagenes: {} }
         };
         mItems.unshift(ex);
@@ -968,13 +1014,19 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           log.marketplace.actualizados++;
         }
         if (!camposBlq.precioPromocional) {
-          const nuevaPromo = typeof eaM.precioPromocional === "number" ? eaM.precioPromocional : null;
-          if (ex.precioPromocional !== nuevaPromo || ex.estadoPromocion !== (nuevaPromo !== null ? "oferta_activa" : "sin_oferta")) {
+          const nuevaPromo = typeof eaM.precioPromocional === "number" && eaM.precioPromocional < (eaM.precioNormal ?? ex.precioNormal ?? 0)
+            ? eaM.precioPromocional
+            : null;
+          const prevEstado = ex.estadoPromocion || (ex.precioPromocional !== null && ex.precioPromocional !== undefined ? "oferta_activa" : "sin_oferta");
+          const nuevoEstado = nuevaPromo !== null
+            ? "oferta_activa"
+            : (prevEstado === "oferta_activa" ? "oferta_finalizada" : "sin_oferta");
+          if (ex.precioPromocional !== nuevaPromo || ex.estadoPromocion !== nuevoEstado) {
             log.marketplace.actualizados++;
           }
           ex.precioPromocional = nuevaPromo;
           ex.descuentoPorcentaje = nuevaPromo !== null ? (eaM.descuentoPorcentaje || 0) : 0;
-          ex.estadoPromocion = nuevaPromo !== null ? "oferta_activa" : "sin_oferta";
+          ex.estadoPromocion = nuevoEstado;
           ex.ofertaVerificada = true;
           ex.fechaFinPromo = eaM.fechaFinPromo || null;
           ex.ultimaVerificacionEA = log.ejecutadoEn;
@@ -1075,6 +1127,13 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           log.marketplace.actualizados++;
         }
       }
+      ex.estadoEA = "disponible";
+      ex.estadoVinculacionEA = ex.enlaceFuente ? "vinculado" : "pendiente";
+      ex.estadoBaseMaestra = ex.lotlab ? "integrado" : "pendiente_base_maestra";
+      ex.estadoRecursos = (ex.portada && Array.isArray(ex.capturas) && ex.capturas.length > 0)
+        ? "completo"
+        : (ex.portada ? "parcial" : "pendiente");
+      ex.visibleEnWeb = true;
       if (ex.estadoPromocion === "oferta_activa") log.marketplace.ofertasActivas++;
     }
     catMarket.items = mItems;

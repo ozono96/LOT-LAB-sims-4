@@ -77,10 +77,49 @@ jobs:
           AFTER_PACKS=$(sha256sum ./_site/data/catalogo-packs.json | awk '{print $1}')
           AFTER_MKT=$(sha256sum ./_site/data/catalogo-marketplace.json | awk '{print $1}')
 
-          CHANGED="false"
-          if [ "$BEFORE_PACKS" != "$AFTER_PACKS" ] || [ "$BEFORE_MKT" != "$AFTER_MKT" ]; then
-            CHANGED="true"
-          fi
+          CHANGED=$(python3 - <<PY
+          import json
+          from pathlib import Path
+
+          before_p = "${BEFORE_PACKS}"
+          after_p = "${AFTER_PACKS}"
+          before_m = "${BEFORE_MKT}"
+          after_m = "${AFTER_MKT}"
+
+          estado_path = Path("./_site/data/sync-catalogos-estado.json")
+          estado = json.loads(estado_path.read_text("utf-8")) if estado_path.is_file() else {}
+          flag_sem = estado.get("hayCambiosRelevantes")
+
+          if flag_sem is None:
+              cambios = (before_p != after_p) or (before_m != after_m)
+          else:
+              cambios = bool(flag_sem) or (before_p != after_p) or (before_m != after_m)
+
+          print("true" if cambios else "false")
+          PY
+          )
+
+          python3 - <<PY
+          import json, os
+          from pathlib import Path
+
+          estado_path = Path("./_site/data/sync-catalogos-estado.json")
+          estado = json.loads(estado_path.read_text("utf-8")) if estado_path.is_file() else {}
+          ult = estado.get("ultimosCambios") or {}
+          pk = ult.get("packs") or {}
+          mk = ult.get("marketplace") or {}
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              lines = [
+                  f"### Sincronización EA Store ({estado.get('entorno', '${ENT}')})",
+                  f"- Ejecutado en: {estado.get('ultimaEjecucionEA', '—')}",
+                  f"- Cambios relevantes detectados: {('${CHANGED}') == 'true'}",
+                  f"- Packs tradicionales: +{pk.get('nuevos', 0)} nuevos, {pk.get('actualizados', 0)} actualizados, {len(pk.get('errores') or [])} errores",
+                  f"- Market Packs: +{mk.get('nuevos', 0)} nuevos, {mk.get('actualizados', 0)} actualizados, {mk.get('ofertasActivas', 0)} ofertas activas, {mk.get('erroresConsulta', 0)} errores consulta, {mk.get('datosIncompletos', 0)} incompletos"
+              ]
+              with open(summary_file, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+          PY
 
           FORZAR="${{ github.event.inputs.forzar_redeploy }}"
           if [ "$CHANGED" = "true" ] || [ "$FORZAR" = "true" ]; then
@@ -98,9 +137,9 @@ jobs:
           new_build_id = f"${STAMP}-{short_hash}"
           published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
-          # Recalcular hashes de archivos de datos y recursos para invalidar caché en lotlabAssetUrl()
+          # Recalcular hashes de datos, scripts, estilos y recursos de packs para invalidar caché en lotlabAssetUrl()
           hashes = mf.get("hashes") if isinstance(mf.get("hashes"), dict) else {}
-          for rel_prefix in ["data/", "img/packs/"]:
+          for rel_prefix in ["data/", "js/", "css/", "img/packs/"]:
               for f in site.rglob("*"):
                   if f.is_file():
                       rel = f.relative_to(site).as_posix()
@@ -155,6 +194,15 @@ jobs:
             echo "desplegar=false" >> "$GITHUB_OUTPUT"
             echo "Sin novedades respecto a la última release."
           fi
+
+      - name: Guardar registro de diagnóstico EA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ea-sync-diagnostico-${{ github.run_id }}
+          path: ./_site/data/sync-catalogos-estado.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Configurar GitHub Pages
         if: steps.sync.outputs.desplegar == 'true'

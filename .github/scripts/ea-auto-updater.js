@@ -47,6 +47,31 @@ function slugifyId(str) {
     .replace(/^-+|-+$/g, "");
 }
 
+function esErrorReintentableEA(err) {
+  const msg = String(err?.message || err || "");
+  return /Timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|EPIPE|socket hang up|HTTP (429|5\d\d)/i.test(msg);
+}
+
+async function ejecutarConReintentosEA(fn, opciones = {}) {
+  const maxIntentos = Math.max(1, Number(opciones.maxIntentos) || 3);
+  const baseEsperaMs = Math.max(0, Number(opciones.baseEsperaMs ?? 500));
+  let ultimoErr = null;
+  for (let intento = 1; intento <= maxIntentos; intento++) {
+    try {
+      return await fn(intento);
+    } catch (err) {
+      ultimoErr = err;
+      if (intento >= maxIntentos || !esErrorReintentableEA(err)) {
+        throw err;
+      }
+      if (baseEsperaMs > 0) {
+        await new Promise(r => setTimeout(r, baseEsperaMs * intento));
+      }
+    }
+  }
+  throw ultimoErr;
+}
+
 function fetchTexto(url, timeoutMs = 15000, redirects = 4) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
@@ -363,7 +388,7 @@ function clasificarTipoContenidoMarketplace({ titulo = "", descripcion = "", des
   return "";
 }
 
-function extraerDatosDeFichaMarketRSC(rsc, url = "") {
+function extraerDatosDeFichaMarketRSC(rsc, url = "", targetOfferId = "") {
   let descripcionLarga = "";
   const chunksMapa = mapearChunksRSC(rsc);
   const pdpMatch = rsc.match(/PdpDetailsSection_details-content[^}]*"description":"([^"]+)"/);
@@ -419,15 +444,47 @@ function extraerDatosDeFichaMarketRSC(rsc, url = "") {
     || extraerBundleIdDeUrl(rsc)
     || null;
 
-  return { descripcionLarga, imagenesBundle: bundleImgs, bundleId, url };
+  // Extraer precio normal y promocional en Moolas de la ficha individual (OfferForVirtualCurrency)
+  let precioNormal = null;
+  let precioPromocional = null;
+  let descuentoPorcentaje = 0;
+  let tienePrecioOficial = false;
+  const targetNorm = String(targetOfferId || "").trim().toLowerCase();
+  const slugUrl = decodeURIComponent(String(url || "").split("?")[0].replace(/\/+$/, "").split("/").pop() || "").trim().toLowerCase();
+  const prodsFicha = extraerMarketPacksDeRSC(rsc);
+  const prodMatch = prodsFicha.find(p => {
+    const oid = String(p.offerId || "").trim().toLowerCase();
+    return (targetNorm && oid === targetNorm) || (slugUrl && oid === slugUrl);
+  }) || (prodsFicha.length === 1 ? prodsFicha[0] : null);
+
+  if (prodMatch && typeof prodMatch.precioNormal === "number") {
+    tienePrecioOficial = true;
+    precioNormal = prodMatch.precioNormal;
+    precioPromocional = typeof prodMatch.precioPromocional === "number" ? prodMatch.precioPromocional : null;
+    descuentoPorcentaje = prodMatch.descuentoPorcentaje || 0;
+  }
+
+  return {
+    descripcionLarga,
+    imagenesBundle: bundleImgs,
+    bundleId,
+    url,
+    tienePrecioOficial,
+    precioNormal,
+    precioPromocional,
+    descuentoPorcentaje
+  };
 }
 
-async function consultarFichaMakerPackEAStandalone(offerId, fetchTextoFn = fetchTexto) {
+async function consultarFichaMakerPackEAStandalone(offerId, fetchTextoFn = null) {
   const url = `https://www.ea.com/es/games/the-sims/the-sims-4/buy/maker-packs/${encodeURIComponent(offerId)}`;
+  const fnFetch = typeof fetchTextoFn === "function"
+    ? fetchTextoFn
+    : (u) => ejecutarConReintentosEA(() => fetchTexto(u));
   try {
-    const html = await fetchTextoFn(url);
+    const html = await fnFetch(url);
     const rsc = decodificarRSC(html);
-    const datos = extraerDatosDeFichaMarketRSC(rsc, url);
+    const datos = extraerDatosDeFichaMarketRSC(rsc, url, offerId);
     return { ok: true, ...datos };
   } catch (err) {
     return { ok: false, url, error: err.message };
@@ -524,22 +581,30 @@ function extraerMarketPacksDeRSC(rsc) {
   return prods;
 }
 
-async function consultarMarketPacksOficialEAStandalone() {
+async function consultarMarketPacksOficialEAStandalone(fetchTextoFn = null) {
   const todos = [];
   const seen = new Set();
+  const errores = [];
+  const fnFetch = typeof fetchTextoFn === "function"
+    ? fetchTextoFn
+    : (u) => ejecutarConReintentosEA(() => fetchTexto(u));
   for (const pageNum of [1, 2, 3]) {
     const url = `https://www.ea.com/es/games/the-sims/the-sims-4/store/categories/maker-packs?page=${pageNum}`;
-    const html = await fetchTexto(url);
-    const rsc = decodificarRSC(html);
-    for (const p of extraerMarketPacksDeRSC(rsc)) {
-      const k = p.offerId.toLowerCase();
-      if (!seen.has(k)) {
-        seen.add(k);
-        todos.push(p);
+    try {
+      const html = await fnFetch(url);
+      const rsc = decodificarRSC(html);
+      for (const p of extraerMarketPacksDeRSC(rsc)) {
+        const k = p.offerId.toLowerCase();
+        if (!seen.has(k)) {
+          seen.add(k);
+          todos.push(p);
+        }
       }
+    } catch (err) {
+      errores.push(`maker-packs p${pageNum}: ${err.message}`);
     }
   }
-  return todos;
+  return { items: todos, errores };
 }
 
 function extraerPacksTradicionalesDeRSC(rsc, tipoDefecto) {
@@ -600,6 +665,47 @@ async function descargarRecursoSiNecesario(webRoot, relPathObjetivo, remoteUrl, 
   }
 }
 
+function calcularHashSemanticoCatalogo(data, tipo = "market") {
+  if (!data || typeof data !== "object") return "";
+  const CAMPOS_TIEMPO_RAIZ = new Set(["ultimaActualizacion", "ultimaVerificacionPromosEA"]);
+  const CAMPOS_TIEMPO_ITEM = new Set(["ultimaVerificacionEA", "ultimaActualizacionEA", "ultimoIntentoEA"]);
+
+  const normalizar = (val, enItem = false) => {
+    if (Array.isArray(val)) return val.map(v => normalizar(v, enItem));
+    if (val && typeof val === "object") {
+      const out = {};
+      for (const k of Object.keys(val).sort()) {
+        if (enItem && CAMPOS_TIEMPO_ITEM.has(k)) continue;
+        if (val[k] === undefined) continue;
+        if (enItem && k === "ultimoErrorPromo" && val[k] === null) continue;
+        out[k] = normalizar(val[k], enItem);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  const copia = {};
+  for (const k of Object.keys(data).sort()) {
+    if (CAMPOS_TIEMPO_RAIZ.has(k)) continue;
+    if (k === "resumenPromocionesEA" && data[k] && typeof data[k] === "object") {
+      const resSinTs = {};
+      for (const rk of Object.keys(data[k]).sort()) {
+        if (rk === "ultimaComprobacion") continue;
+        resSinTs[rk] = data[k][rk];
+      }
+      copia[k] = resSinTs;
+      continue;
+    }
+    if ((tipo === "packs" && k === "packs") || (tipo === "market" && k === "items")) {
+      copia[k] = Array.isArray(data[k]) ? data[k].map(it => normalizar(it, true)) : [];
+      continue;
+    }
+    copia[k] = normalizar(data[k], false);
+  }
+  return crypto.createHash("sha256").update(JSON.stringify(copia)).digest("hex");
+}
+
 function registrarConflictoCampo(item, campo, valorLocal, valorEA) {
   if (!item.conflictosSync || typeof item.conflictosSync !== "object") {
     item.conflictosSync = {};
@@ -622,15 +728,18 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
   const log = {
     entorno,
     ejecutadoEn: new Date().toISOString(),
-    packs: { nuevos: 0, actualizados: 0, conflictos: 0, errores: [] },
-    marketplace: { nuevos: 0, actualizados: 0, ofertasActivas: 0, errores: [] }
+    hayCambiosRelevantes: false,
+    packs: { nuevos: 0, actualizados: 0, conflictos: 0, cambiosReales: false, errores: [] },
+    marketplace: { nuevos: 0, actualizados: 0, ofertasActivas: 0, erroresConsulta: 0, datosIncompletos: 0, cambiosReales: false, errores: [] }
   };
 
   // 1. Leer catálogos existentes
+  const packsExistia = fs.existsSync(packsJsonPath);
   let catPacks = { version: "1.0.0", ultimaActualizacion: "", totalPacks: 0, packs: [] };
-  if (fs.existsSync(packsJsonPath)) {
+  if (packsExistia) {
     catPacks = JSON.parse(fs.readFileSync(packsJsonPath, "utf8"));
   }
+  const semBeforePacks = packsExistia ? calcularHashSemanticoCatalogo(catPacks, "packs") : "";
   const packsList = Array.isArray(catPacks.packs) ? catPacks.packs : [];
 
   // 2. Consultar packs tradicionales en EA Store (o fuente mock en pruebas)
@@ -644,7 +753,7 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
       for (const pageNum of [1, 2, 3]) {
         const url = `https://www.ea.com/es/games/the-sims/the-sims-4/store/categories/${cat.slug}?page=${pageNum}`;
         try {
-          const html = await fetchTexto(url);
+          const html = await ejecutarConReintentosEA(() => fetchTexto(url));
           const rsc = decodificarRSC(html);
           const encontrados = extraerPacksTradicionalesDeRSC(rsc, cat.tipo);
           if (encontrados.length === 0) break;
@@ -813,8 +922,9 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           const nuevoEstadoPromo = promoVal !== null
             ? "oferta_activa"
             : (prevEstadoPromo === "oferta_activa" ? "oferta_finalizada" : "sin_oferta");
-          if (existente.precioPromocional !== promoVal || existente.estadoPromocion !== nuevoEstadoPromo) {
+          if (existente.precioPromocional !== promoVal || existente.estadoPromocion !== nuevoEstadoPromo || existente.enOferta !== (promoVal !== null)) {
             existente.precioPromocional = promoVal;
+            existente.enOferta = promoVal !== null;
             existente.descuentoPorcentaje = promoVal !== null ? (eaPack.descuentoPorcentaje || Math.round(((eaPack.precioNormal - promoVal) / eaPack.precioNormal) * 100)) : 0;
             existente.estadoPromocion = nuevoEstadoPromo;
             existente.fechaFinPromo = eaPack.fechaFinPromo || null;
@@ -926,16 +1036,104 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
 
   catPacks.packs = packsList;
   catPacks.totalPacks = packsList.length;
-  catPacks.ultimaActualizacion = log.ejecutadoEn;
-  fs.mkdirSync(path.dirname(packsJsonPath), { recursive: true });
-  fs.writeFileSync(packsJsonPath, JSON.stringify(catPacks, null, 2), "utf8");
+  const semAfterPacks = calcularHashSemanticoCatalogo(catPacks, "packs");
+  const packsCambiaron = !packsExistia || semAfterPacks !== semBeforePacks;
+  log.packs.cambiosReales = packsCambiaron;
+  if (packsCambiaron) {
+    catPacks.ultimaActualizacion = log.ejecutadoEn;
+    fs.mkdirSync(path.dirname(packsJsonPath), { recursive: true });
+    fs.writeFileSync(packsJsonPath, JSON.stringify(catPacks, null, 2), "utf8");
+  }
 
   // 3. Sincronizar Market Packs usando la lógica oficial verificada (o módulo local marketplace-catalog)
+  const marketExistia = fs.existsSync(marketJsonPath);
   let catMarket = { version: "1.0", ultimaActualizacion: "", totalItems: 0, items: [] };
-  if (fs.existsSync(marketJsonPath)) {
+  if (marketExistia) {
     catMarket = JSON.parse(fs.readFileSync(marketJsonPath, "utf8"));
   }
+  const semBeforeMarket = marketExistia ? calcularHashSemanticoCatalogo(catMarket, "market") : "";
   const mItems = Array.isArray(catMarket.items) ? catMarket.items : [];
+
+  const aplicarEstadoPromoMarket = (ex, fuente) => {
+    const camposBlq = ex.bloqueos?.campos || {};
+    const nowTs = Date.parse(log.ejecutadoEn) || Date.now();
+    const tienePrecio = Boolean(fuente && typeof fuente.precioNormal === "number" && !isNaN(fuente.precioNormal));
+
+    if (!fuente || fuente.ok === false) {
+      if (ex.fechaFinPromo) {
+        const finTs = Date.parse(ex.fechaFinPromo);
+        if (!isNaN(finTs) && finTs < nowTs && !camposBlq.precioPromocional) {
+          ex.precioPromocional = null;
+          ex.enOferta = false;
+          ex.descuentoPorcentaje = 0;
+          ex.estadoPromocion = "oferta_finalizada";
+          ex.ofertaVerificada = true;
+          ex.fechaFinPromo = null;
+          ex.ultimoErrorPromo = null;
+          log.marketplace.actualizados++;
+          return;
+        }
+      }
+      ex.estadoPromocion = "error_consulta";
+      ex.ofertaVerificada = false;
+      ex.ultimoErrorPromo = fuente?.error || "No se pudo consultar el precio actual en EA Store";
+      ex.ultimoIntentoEA = log.ejecutadoEn;
+      return;
+    }
+
+    if (!tienePrecio || fuente.tienePrecioOficial === false) {
+      if (ex.fechaFinPromo) {
+        const finTs = Date.parse(ex.fechaFinPromo);
+        if (!isNaN(finTs) && finTs < nowTs && !camposBlq.precioPromocional) {
+          ex.precioPromocional = null;
+          ex.enOferta = false;
+          ex.descuentoPorcentaje = 0;
+          ex.estadoPromocion = "oferta_finalizada";
+          ex.ofertaVerificada = true;
+          ex.fechaFinPromo = null;
+          ex.ultimoErrorPromo = null;
+          log.marketplace.actualizados++;
+          return;
+        }
+      }
+      ex.estadoPromocion = "datos_incompletos";
+      ex.ofertaVerificada = false;
+      ex.ultimoErrorPromo = "Respuesta de EA sin bloque de precio oficial";
+      ex.ultimoIntentoEA = log.ejecutadoEn;
+      return;
+    }
+
+    if (!camposBlq.precioNormal && ex.precioNormal !== fuente.precioNormal) {
+      ex.precioNormal = fuente.precioNormal;
+      log.marketplace.actualizados++;
+    }
+
+    if (!camposBlq.precioPromocional) {
+      const baseNormal = typeof fuente.precioNormal === "number" ? fuente.precioNormal : (ex.precioNormal ?? 0);
+      const nuevaPromo = typeof fuente.precioPromocional === "number" && fuente.precioPromocional >= 0 && fuente.precioPromocional < baseNormal
+        ? fuente.precioPromocional
+        : null;
+      const prevEstado = ex.estadoPromocion || (ex.precioPromocional !== null && ex.precioPromocional !== undefined ? "oferta_activa" : "sin_oferta");
+      const nuevoEstado = nuevaPromo !== null
+        ? "oferta_activa"
+        : ((prevEstado === "oferta_activa" || ex.enOferta === true || (typeof ex.precioPromocional === "number" && ex.precioPromocional !== null)) ? "oferta_finalizada" : "sin_oferta");
+      const nuevoPct = nuevaPromo !== null && baseNormal > 0
+        ? (fuente.descuentoPorcentaje || Math.round(((baseNormal - nuevaPromo) / baseNormal) * 100))
+        : 0;
+      if (ex.precioPromocional !== nuevaPromo || ex.estadoPromocion !== nuevoEstado || ex.descuentoPorcentaje !== nuevoPct || ex.enOferta !== (nuevaPromo !== null)) {
+        log.marketplace.actualizados++;
+      }
+      ex.precioPromocional = nuevaPromo;
+      ex.enOferta = nuevaPromo !== null;
+      ex.descuentoPorcentaje = nuevoPct;
+      ex.estadoPromocion = nuevoEstado;
+      ex.ofertaVerificada = true;
+      ex.fechaFinPromo = nuevaPromo !== null ? (fuente.fechaFinPromo || null) : null;
+      ex.ultimoErrorPromo = null;
+      ex.ultimaVerificacionEA = log.ejecutadoEn;
+      ex.ultimoIntentoEA = log.ejecutadoEn;
+    }
+  };
 
   const aplicarListaMarketEA = async (listaEA) => {
     const mapaM = new Map();
@@ -947,8 +1145,10 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
       ? opciones._fetchFichaMarket
       : (offerId) => consultarFichaMakerPackEAStandalone(offerId);
 
+    const ofertasProcesadas = new Set();
     for (const eaM of (listaEA || [])) {
       const key = (eaM.offerId || eaM.id || "").toLowerCase();
+      if (key) ofertasProcesadas.add(key);
       let ex = key ? mapaM.get(key) : null;
       const esNuevo = !ex;
 
@@ -978,11 +1178,14 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           precioNormal: eaM.precioNormal ?? null,
           precioSugerido: typeof eaM.precioNormal === "number" ? `${eaM.precioNormal} Moola` : "",
           precioPromocional: typeof eaM.precioPromocional === "number" ? eaM.precioPromocional : null,
+          enOferta: typeof eaM.precioPromocional === "number",
           descuentoPorcentaje: eaM.descuentoPorcentaje || 0,
-          estadoPromocion: typeof eaM.precioPromocional === "number" ? "oferta_activa" : "sin_oferta",
-          ofertaVerificada: true,
+          estadoPromocion: typeof eaM.precioPromocional === "number" ? "oferta_activa" : (typeof eaM.precioNormal === "number" ? "sin_oferta" : "datos_incompletos"),
+          ofertaVerificada: typeof eaM.precioNormal === "number",
           fechaFinPromo: eaM.fechaFinPromo || null,
-          ultimaVerificacionEA: log.ejecutadoEn,
+          ultimoErrorPromo: null,
+          ultimaVerificacionEA: typeof eaM.precioNormal === "number" ? log.ejecutadoEn : null,
+          ultimoIntentoEA: log.ejecutadoEn,
           descripcion: eaM.descripcion || "",
           descripcionLarga: eaM.descripcionLarga || eaM.descripcion || "",
           portada: portM || "",
@@ -1008,29 +1211,14 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
         mapaM.set(ex.id.toLowerCase(), ex);
         log.marketplace.nuevos++;
       } else if (!(ex.bloqueos?.total) && !(ex.esGratuito === true || ex.tipoGratuidad === "permanente" || ex.tipoGratuidad === "temporal_promocional")) {
-        const camposBlq = ex.bloqueos?.campos || {};
-        if (typeof eaM.precioNormal === "number" && !camposBlq.precioNormal && ex.precioNormal !== eaM.precioNormal) {
-          ex.precioNormal = eaM.precioNormal;
-          log.marketplace.actualizados++;
-        }
-        if (!camposBlq.precioPromocional) {
-          const nuevaPromo = typeof eaM.precioPromocional === "number" && eaM.precioPromocional < (eaM.precioNormal ?? ex.precioNormal ?? 0)
-            ? eaM.precioPromocional
-            : null;
-          const prevEstado = ex.estadoPromocion || (ex.precioPromocional !== null && ex.precioPromocional !== undefined ? "oferta_activa" : "sin_oferta");
-          const nuevoEstado = nuevaPromo !== null
-            ? "oferta_activa"
-            : (prevEstado === "oferta_activa" ? "oferta_finalizada" : "sin_oferta");
-          if (ex.precioPromocional !== nuevaPromo || ex.estadoPromocion !== nuevoEstado) {
-            log.marketplace.actualizados++;
-          }
-          ex.precioPromocional = nuevaPromo;
-          ex.descuentoPorcentaje = nuevaPromo !== null ? (eaM.descuentoPorcentaje || 0) : 0;
-          ex.estadoPromocion = nuevoEstado;
-          ex.ofertaVerificada = true;
-          ex.fechaFinPromo = eaM.fechaFinPromo || null;
-          ex.ultimaVerificacionEA = log.ejecutadoEn;
-        }
+        aplicarEstadoPromoMarket(ex, {
+          ok: true,
+          tienePrecioOficial: typeof eaM.precioNormal === "number",
+          precioNormal: eaM.precioNormal,
+          precioPromocional: eaM.precioPromocional,
+          descuentoPorcentaje: eaM.descuentoPorcentaje,
+          fechaFinPromo: eaM.fechaFinPromo || null
+        });
       }
 
       // Completar ficha individual (galería, descripción larga, bundleId, tipoContenido) cuando falten o estén pendientes
@@ -1136,11 +1324,76 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
       ex.visibleEnWeb = true;
       if (ex.estadoPromocion === "oferta_activa") log.marketplace.ofertasActivas++;
     }
+
+    // EA SSR solo devuelve los 30 Maker Packs más recientes en el listado;
+    // verificar los restantes ítems de pago directamente en su ficha oficial /buy/maker-packs/<offerId>
+    const restantesMkt = mItems.filter(it => {
+      if (!it || !it.offerId) return false;
+      if (it.bloqueos?.total) return false;
+      if (it.esGratuito === true || it.tipoGratuidad === "permanente" || it.tipoGratuidad === "temporal_promocional") return false;
+      return !ofertasProcesadas.has(it.offerId.toLowerCase());
+    });
+
+    const BATCH_MKT = 5;
+    for (let i = 0; i < restantesMkt.length; i += BATCH_MKT) {
+      const lote = restantesMkt.slice(i, i + BATCH_MKT);
+      await Promise.all(lote.map(async (ex) => {
+        let ficha = null;
+        try {
+          ficha = await fetchFichaFn(ex.offerId);
+        } catch (errF) {
+          ficha = { ok: false, error: errF.message || "Error consultando ficha EA" };
+        }
+        aplicarEstadoPromoMarket(ex, ficha);
+        if (!ficha || !ficha.ok) {
+          log.marketplace.errores.push(`Ficha ${ex.offerId}: ${ficha?.error || "error de consulta"}`);
+        } else if (!ficha.tienePrecioOficial) {
+          log.marketplace.errores.push(`Ficha ${ex.offerId}: respuesta incompleta sin precio oficial`);
+        }
+        if (ex.estadoPromocion === "oferta_activa") log.marketplace.ofertasActivas++;
+      }));
+    }
+
+    const resumenMkt = {
+      total: mItems.length,
+      ofertasActivas: 0,
+      sinOferta: 0,
+      ofertasFinalizadas: 0,
+      datosIncompletos: 0,
+      erroresConsulta: 0,
+      pendientes: 0,
+      gratuitos: 0,
+      ultimaComprobacion: log.ejecutadoEn
+    };
+    for (const it of mItems) {
+      if (!it) continue;
+      if (it.esGratuito === true || it.tipoGratuidad === "permanente" || it.tipoGratuidad === "temporal_promocional") {
+        resumenMkt.gratuitos++;
+        continue;
+      }
+      if (it.estadoPromocion === "oferta_activa") resumenMkt.ofertasActivas++;
+      else if (it.estadoPromocion === "oferta_finalizada") resumenMkt.ofertasFinalizadas++;
+      else if (it.estadoPromocion === "sin_oferta") resumenMkt.sinOferta++;
+      else if (it.estadoPromocion === "datos_incompletos") resumenMkt.datosIncompletos++;
+      else if (it.estadoPromocion === "error_consulta") resumenMkt.erroresConsulta++;
+      else resumenMkt.pendientes++;
+    }
+    log.marketplace.ofertasActivas = resumenMkt.ofertasActivas;
+    log.marketplace.erroresConsulta = resumenMkt.erroresConsulta;
+    log.marketplace.datosIncompletos = resumenMkt.datosIncompletos;
+
     catMarket.items = mItems;
     catMarket.totalItems = mItems.length;
-    catMarket.ultimaActualizacion = log.ejecutadoEn;
-    catMarket.ultimaVerificacionPromosEA = log.ejecutadoEn;
-    fs.writeFileSync(marketJsonPath, JSON.stringify(catMarket, null, 2), "utf8");
+    catMarket.resumenPromocionesEA = resumenMkt;
+    const semAfterMarket = calcularHashSemanticoCatalogo(catMarket, "market");
+    const marketCambio = !marketExistia || semAfterMarket !== semBeforeMarket;
+    log.marketplace.cambiosReales = marketCambio;
+    if (marketCambio) {
+      catMarket.ultimaActualizacion = log.ejecutadoEn;
+      catMarket.ultimaVerificacionPromosEA = log.ejecutadoEn;
+      fs.mkdirSync(path.dirname(marketJsonPath), { recursive: true });
+      fs.writeFileSync(marketJsonPath, JSON.stringify(catMarket, null, 2), "utf8");
+    }
   };
 
   if (typeof opciones._fetchMarketEA === "function") {
@@ -1154,22 +1407,33 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
           const resMkt = await mktMgr.verificarPromocionesMarketplaceEA();
           log.marketplace.actualizados += resMkt?.cambios || 0;
           log.marketplace.ofertasActivas = resMkt?.resumen?.ofertasActivas || 0;
+          if (fs.existsSync(marketJsonPath)) {
+            const postMarket = JSON.parse(fs.readFileSync(marketJsonPath, "utf8"));
+            log.marketplace.cambiosReales = !marketExistia || calcularHashSemanticoCatalogo(postMarket, "market") !== semBeforeMarket;
+          }
         }
       } else {
-        const listaEA = await consultarMarketPacksOficialEAStandalone();
-        await aplicarListaMarketEA(listaEA);
+        const resLista = await consultarMarketPacksOficialEAStandalone();
+        if (Array.isArray(resLista.errores) && resLista.errores.length > 0) {
+          log.marketplace.errores.push(...resLista.errores);
+        }
+        await aplicarListaMarketEA(resLista.items || []);
       }
     } catch (err) {
       log.marketplace.errores.push(err.message);
     }
   }
 
-  // 4. Actualizar estado de sincronización y hash técnico (nunca toca config.js)
+  log.hayCambiosRelevantes = Boolean(log.packs.cambiosReales || log.marketplace.cambiosReales);
+
+  // 4. Actualizar estado de sincronización y hash técnico (siempre persiste diagnóstico aunque no haya cambios)
   let estadoPrev = { entorno, historial: [] };
   if (fs.existsSync(estadoJsonPath)) {
     try { estadoPrev = JSON.parse(fs.readFileSync(estadoJsonPath, "utf8")); } catch (_) {}
   }
-  const hashPacks = crypto.createHash("sha256").update(fs.readFileSync(packsJsonPath)).digest("hex").slice(0, 16);
+  const hashPacks = fs.existsSync(packsJsonPath)
+    ? crypto.createHash("sha256").update(fs.readFileSync(packsJsonPath)).digest("hex").slice(0, 16)
+    : "";
   const hashMarket = fs.existsSync(marketJsonPath)
     ? crypto.createHash("sha256").update(fs.readFileSync(marketJsonPath)).digest("hex").slice(0, 16)
     : "";
@@ -1179,12 +1443,14 @@ async function ejecutarActualizacionAutonomaEA(opciones = {}) {
   const estadoFinal = {
     entorno,
     ultimaEjecucionEA: log.ejecutadoEn,
+    hayCambiosRelevantes: log.hayCambiosRelevantes,
     versionDatos,
     hashPacks,
     hashMarket,
     ultimosCambios: log,
     historial
   };
+  fs.mkdirSync(path.dirname(estadoJsonPath), { recursive: true });
   fs.writeFileSync(estadoJsonPath, JSON.stringify(estadoFinal, null, 2), "utf8");
 
   return estadoFinal;
@@ -1208,6 +1474,10 @@ if (require.main === module) {
 
 module.exports = {
   ejecutarActualizacionAutonomaEA,
+  calcularHashSemanticoCatalogo,
+  ejecutarConReintentosEA,
+  consultarMarketPacksOficialEAStandalone,
+  consultarFichaMakerPackEAStandalone,
   extraerPacksTradicionalesDeRSC,
   extraerDatosDeFichaTradicionalRSC,
   extraerMarketPacksDeRSC,
